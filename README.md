@@ -36,26 +36,6 @@ HTTP API (FastAPI + OpenAPI /docs)
 | `GET /api/metrics` | Live counts of orders, online riders, location pings, dispatch stats, over-capacity invariant check. |
 | `GET /docs` | Interactive Swagger OpenAPI documentation. |
 
-## Walkthrough Deep-Dive Answers
-
-### 1. How do we prevent double assignment and rider capacity overflow?
-In `app/dispatch.py` (`accept_offer_atomic`), acceptance executes inside a serialized atomic transaction using **two conditional Compare-And-Swap (CAS) `UPDATE` statements**:
-1. `UPDATE orders SET assigned_rider_id = :rid WHERE id = :oid AND status = 'READY' AND assigned_rider_id IS NULL` — if `rowcount != 1`, the order was already taken → rollback and return `409 ORDER_ALREADY_ASSIGNED`.
-2. `UPDATE riders SET active_load = active_load + 1 WHERE id = :rid AND active_load < capacity` — if `rowcount != 1`, the rider is full → rollback both changes and return `409 RIDER_AT_CAPACITY`.
-3. All other `PENDING` offers for the same order are immediately marked `CANCELLED`.
-
-### 2. What happens when a rider accepts after the 30-second timeout?
-- Every offer has `expires_at = created_at + 30s`.
-- A background reaper loop checks expired `PENDING` offers every second, marks them `EXPIRED`, and re-enqueues the order so the next nearest rider receives a new offer.
-- Even if a rider races in right between the deadline and the reaper tick, `accept_offer_atomic` explicitly checks `offer.expires_at <= now` first, marks the offer `EXPIRED`, re-enqueues the order, and returns `409 OFFER_EXPIRED`.
-
-### 3. How do rider location writes scale?
-- High-frequency 5s pings hit `RiderLocationStore` (`app/location_store.py`), which uses a **spatial grid index** (`0.01°` cells ≈ 1.1 km).
-- Writes are **O(1)** dictionary/set updates instead of full table scans.
-- Nearest-rider dispatch queries scan only the neighboring cells covering the target radius (**O(k)**), then apply exact Haversine distance.
-- Riders silent for `>= 60s` are filtered immediately on read and swept offline by the background loop.
-- For multi-instance horizontal scaling, the store interface maps directly to **Redis GEO (`GEOADD` / `GEOSEARCH`)** + key TTLs.
-
 ## Quickstart (Local)
 
 ```bash
